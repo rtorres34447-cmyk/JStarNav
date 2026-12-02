@@ -839,10 +839,26 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-disabled: true
       - name: Compile APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle --no-daemon --console=plain --stacktrace :app:assembleDebug
+        run: |
+          set -euo pipefail
+          # Prefer the Google-hosted Central mirror, retaining the original repositories.
+          sed -i 's/mavenCentral()/maven { url "https:\/\/maven-central.storage-download.googleapis.com\/maven2\/" }; mavenCentral()/g' settings.gradle
+          cat settings.gradle
+          for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+            echo "Checking $base"
+            curl -L -sS --connect-timeout 10 --max-time 30 -o /dev/null -w 'HTTP %{http_code}\n' "$base/commons-codec/commons-codec/1.10/commons-codec-1.10.pom" || true
+          done
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --console=plain --stacktrace --refresh-dependencies :app:assembleDebug; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
