@@ -1,0 +1,38 @@
+name: MKamuy NAV - Jelly Star
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        if: ${{ hashFiles('gradlew') != '' }}
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build Android source or package existing APK
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+            find . -path '*/build/outputs/apk/*' -name '*.apk' -exec cp {} dist/ \;
+          else
+            echo 'No Gradle source project: packaging existing APK, not rebuilding.'
+            cp apk/MKamuy-NAV-Jelly-Star-V10.apk dist/
+          fi
+          for apk in dist/*.apk; do
+            unzip -tq "$apk"
+          done
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MKamuy-NAV-Jelly-Star
+          path: dist/
+          if-no-files-found: error
