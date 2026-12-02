@@ -1,10 +1,11 @@
-name: Build MKNav Jelly Star V12
+name: Build MKNav Jelly Star V13 Native GPS
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/MKNav-V12.yml'
+      - '.github/workflows/MKNav-V13.yml'
+      - '.github/workflows/main.yml'
 permissions:
   contents: read
 jobs:
@@ -12,7 +13,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Restore V11 source and apply V12 driving monitor
+        with:
+          ref: 81f50be0c967e833ece0c188394fc5159b582537
+          persist-credentials: false
+      - name: Restore V11 source and apply V13 driving monitor
         shell: bash
         run: |
           set -euo pipefail
@@ -20,6 +24,7 @@ jobs:
           import base64, io, pathlib, re, zipfile, os
           import xml.etree.ElementTree as ET
           source = pathlib.Path('.github/workflows/main.yml').read_text()
+          print('Restoring original V11 source from pinned GitHub commit')
           match = re.search(r"<<'PROJECT_END_B64'[^\n]*\n(.*?)\n\s*PROJECT_END_B64\s*\n", source, re.S)
           if not match:
               raise SystemExit('Original V11 embedded project missing from main.yml')
@@ -52,11 +57,21 @@ jobs:
           pattern = r'(super\.onCreate\s*\([^;]*\)\s*;)'
           assert re.search(pattern,s), 'MainActivity onCreate not found'
           s = re.sub(pattern,r'\1\n        DriveMonitor.attach(this);',s,count=1)
+          # Start the independent GPS service immediately after location permission is granted.
+          assert 'private void startGps(){' in s
+          s = s.replace('private void startGps(){', 'private void startGps(){DriveMonitor.arm(this);')
+          s = s.replace('AUTO-OPEN ABOVE 20 km/h', 'AUTO-OPEN ABOVE 10 km/h')
+          s = s.replace('if(speedKmh>20f)', 'if(speedKmh>10f)')
           j.write_text(s)
+          # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
+          watch = j.with_name('WatchLinkService.java')
+          w = watch.read_text()
+          assert 'beginSpeedMonitoring();' in w
+          watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(int(m[2])+1),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"12.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(13,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"13.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -78,6 +93,7 @@ jobs:
               private PowerManager.WakeLock cpu;
               private long above = -1, below = -1, lastFix = -1;
               private boolean active;
+              private long lastNotice = 0, lastLaunch = 0;
               public static void attach(Activity a) {
                   if (!attached) {
                       attached = true;
@@ -93,7 +109,7 @@ jobs:
                   }
                   arm(a);
               }
-              private static void arm(Activity a) {
+              public static void arm(Activity a) {
                   if (a.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
                   start(a);
               }
@@ -124,21 +140,32 @@ jobs:
                       cpu.acquire();
                       gps = getSystemService(LocationManager.class);
                       gps.requestLocationUpdates(LocationManager.GPS_PROVIDER,1000L,0f,this);
+                      report("Waiting for Jelly Star GPS fix");
                   } catch (RuntimeException e) { android.util.Log.w("MKNav","GPS monitor failed",e); stopSelf(); }
               }
               public int onStartCommand(Intent i,int flags,int id) { return START_STICKY; }
+              private void report(String message) {
+                  PendingIntent open = PendingIntent.getActivity(this,13,new Intent(this,MainActivity.class),PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_menu_mylocation).setContentTitle("MKNav - Jelly Star GPS").setContentText(message).setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true).build();
+                  getSystemService(NotificationManager.class).notify(1201,n);
+              }
               public void onLocationChanged(Location l) {
                   long now = SystemClock.elapsedRealtime();
-                  if (!l.hasSpeed() || (l.hasAccuracy() && l.getAccuracy()>40f)) { above=-1; return; }
+                  if (!LocationManager.GPS_PROVIDER.equals(l.getProvider()) || !l.hasSpeed() || (l.hasAccuracy() && l.getAccuracy()>40f) || now-l.getElapsedRealtimeNanos()/1000000L>5000L) { above=-1; return; }
                   if (lastFix>=0 && now-lastFix>5000) above=-1;
                   lastFix=now;
                   float speed=l.getSpeed()*3.6f;
+                  if(now-lastNotice>=3000) {
+                      lastNotice=now;
+                      report(String.format(java.util.Locale.US,"GPS %.1f km/h | %s",speed,Settings.canDrawOverlays(this)?"Auto-open ready":"Allow display over other apps"));
+                  }
                   if(speed>10f) {
                       below=-1;
                       if(above<0) above=now;
-                      if(!active && now-above>=3000 && (Build.VERSION.SDK_INT<23 || Settings.canDrawOverlays(this))) {
+                      if(!active && now-above>=3000 && now-lastLaunch>=5000 && Settings.canDrawOverlays(this)) {
+                          lastLaunch=now;
                           Intent i = new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                          try { startActivity(i); active=true; } catch(RuntimeException e) { android.util.Log.w("MKNav","Wake failed",e); }
+                          try { startActivity(i); active=true; report("Driving detected - opening navigation"); } catch(RuntimeException e) { android.util.Log.w("MKNav","Wake failed",e); }
                       }
                   } else {
                       above=-1;
@@ -174,7 +201,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V12 APK
+      - name: Compile V13 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -187,6 +214,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V12-APK
+          name: MKNav-Jelly-Star-V13-Native-GPS-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
