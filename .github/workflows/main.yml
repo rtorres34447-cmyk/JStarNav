@@ -1,10 +1,10 @@
-name: Build MKNav Jelly Star V14 Free Drive
+name: Build MKNav Jelly Star V15 Free Drive
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/MKNav-V14.yml'
+      - '.github/workflows/MKNav-V15.yml'
       - '.github/workflows/main.yml'
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
         with:
           ref: 81f50be0c967e833ece0c188394fc5159b582537
           persist-credentials: false
-      - name: Restore V11 source and apply V14 free-drive monitor
+      - name: Restore V11 source and apply V15 free-drive monitor
         shell: bash
         run: |
           set -euo pipefail
@@ -87,6 +87,49 @@ jobs:
           ''')
           s = s.replace('speedKmh<12f && tick-lastFastAt>30000','speedKmh<3f && tick-lastFastAt>120000')
           s = s.replace('status="READY · CHOOSE A DESTINATION";refresh();}', 'status=drivingReady?"DRIVE MODE · NO DESTINATION":"READY · CHOOSE A DESTINATION";refresh();}')
+          # Visible, persistent switch, independent of destination selection.
+          s = s.replace('applyDriveIntent(getIntent());}', 'applyDriveIntent(getIntent());installAutoOpenSwitch();}', 1)
+          s = s.replace('AUTO-OPEN ABOVE 10 km/h', 'AUTO-OPEN: 10 km/h FOR 10 SECONDS')
+          s = s.replace('drivingReady=false;fastFixes=0;', 'fastFixes=0;')
+          assert 'installAutoOpenSwitch();' in s
+          extra = '''
+              private void installAutoOpenSwitch(){
+                  android.widget.Switch toggle=new android.widget.Switch(this);
+                  toggle.setText("AUTO OPEN");
+                  toggle.setTextSize(11f);
+                  toggle.setTextColor(android.graphics.Color.WHITE);
+                  toggle.setBackgroundColor(0xe6090c14);
+                  int pad=(int)(6*getResources().getDisplayMetrics().density);
+                  toggle.setPadding(pad,0,pad,0);
+                  toggle.setContentDescription("Automatic navigation launch above 10 kilometres per hour for ten seconds");
+                  toggle.setChecked(DriveMonitor.enabled(this));
+                  android.widget.FrameLayout.LayoutParams lp=new android.widget.FrameLayout.LayoutParams(-2,-2,android.view.Gravity.TOP|android.view.Gravity.CENTER_HORIZONTAL);
+                  addContentView(toggle,lp);
+                  toggle.setOnCheckedChangeListener((button,checked)->DriveMonitor.setEnabled(this,checked));
+              }
+          '''
+          if 'void onUserLeaveHint(' not in s:
+              extra += '''
+              @Override protected void onUserLeaveHint(){
+                  DriveMonitor.userClosed(this);
+                  super.onUserLeaveHint();
+              }
+              '''
+          else:
+              s,n = re.subn(r'(void onUserLeaveHint\s*\(\s*\)\s*\{)',r'\1DriveMonitor.userClosed(this);',s,count=1)
+              assert n==1
+          if 'void onBackPressed(' not in s:
+              extra += '''
+              @Override public void onBackPressed(){
+                  DriveMonitor.userClosed(this);
+                  super.onBackPressed();
+              }
+              '''
+          else:
+              s,n = re.subn(r'(void onBackPressed\s*\(\s*\)\s*\{)',r'\1DriveMonitor.userClosed(this);',s,count=1)
+              assert n==1
+          pos=s.rfind('}')
+          s=s[:pos]+extra+s[pos:]
           j.write_text(s)
           # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
           watch = j.with_name('WatchLinkService.java')
@@ -95,8 +138,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(14,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"14.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(15,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"15.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -115,28 +158,44 @@ jobs:
               private static final String CHANNEL = "drive_monitor";
               private static boolean attached;
               private static volatile long openedAt = -1;
+              private static volatile boolean visible, driveSession;
+              private static android.content.SharedPreferences options(Context c) {
+                  return c.getSharedPreferences("drive_monitor_options",Context.MODE_PRIVATE);
+              }
+              public static boolean enabled(Context c) { return options(c).getBoolean("auto_open",true); }
+              public static void setEnabled(Activity a,boolean value) {
+                  options(a).edit().putBoolean("auto_open",value).putBoolean("suppressed",false).apply();
+                  driveSession=false; openedAt=-1;
+                  a.stopService(new Intent(a,DriveMonitor.class));
+                  if(value) arm(a);
+              }
+              public static void userClosed(Context c) {
+                  if(driveSession) options(c).edit().putBoolean("suppressed",true).apply();
+              }
               public static void confirmOpened() { openedAt = SystemClock.elapsedRealtime(); }
               private LocationManager gps;
               private PowerManager.WakeLock cpu;
               private long above = -1, below = -1, lastFix = -1;
+              private int consecutive=0;
               private boolean active;
               private long lastNotice = 0, lastLaunch = 0;
               public static void attach(Activity a) {
                   if (!attached) {
                       attached = true;
                       a.getApplication().registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-                          public void onActivityResumed(Activity x) { if (x instanceof MainActivity) arm(x); }
+                          public void onActivityResumed(Activity x) { if (x instanceof MainActivity) { visible=true; arm(x); } }
                           public void onActivityCreated(Activity x, Bundle b) {}
                           public void onActivityStarted(Activity x) {}
-                          public void onActivityPaused(Activity x) {}
+                          public void onActivityPaused(Activity x) { if (x instanceof MainActivity) visible=false; }
                           public void onActivityStopped(Activity x) {}
                           public void onActivitySaveInstanceState(Activity x, Bundle b) {}
-                          public void onActivityDestroyed(Activity x) {}
+                          public void onActivityDestroyed(Activity x) { if(x instanceof MainActivity && x.isFinishing() && !x.isChangingConfigurations()) userClosed(x); }
                       });
                   }
                   arm(a);
               }
               public static void arm(Activity a) {
+                  if (!enabled(a)) return;
                   if (a.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
                   start(a);
               }
@@ -148,6 +207,7 @@ jobs:
               }
               public static class Boot extends BroadcastReceiver {
                   public void onReceive(Context c, Intent i) {
+                      if (!enabled(c)) return;
                       if (c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
                       if (Build.VERSION.SDK_INT >= 29 && c.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
                       start(c);
@@ -178,33 +238,50 @@ jobs:
               }
               public void onLocationChanged(Location l) {
                   long now = SystemClock.elapsedRealtime();
-                  if (!LocationManager.GPS_PROVIDER.equals(l.getProvider()) || !l.hasSpeed() || (l.hasAccuracy() && l.getAccuracy()>40f) || now-l.getElapsedRealtimeNanos()/1000000L>5000L) { above=-1; return; }
-                  if (lastFix>=0 && now-lastFix>5000) above=-1;
-                  lastFix=now;
-                  float speed=l.getSpeed()*3.6f;
-                  if(now-lastNotice>=3000) {
-                      lastNotice=now;
-                      report(String.format(java.util.Locale.US,"GPS %.1f km/h | %s",speed,Settings.canDrawOverlays(this)?"Auto-open ready":"Allow display over other apps"));
+                  long fix = l.getElapsedRealtimeNanos()/1000000L;
+                  if(!enabled(this)){stopSelf();return;}
+                  if (!LocationManager.GPS_PROVIDER.equals(l.getProvider()) || !l.hasSpeed() ||
+                      !l.hasAccuracy() || l.getAccuracy()>25f || now-fix>2500L || fix>now ||
+                      (Build.VERSION.SDK_INT>=26 && l.hasSpeedAccuracy() && l.getSpeedAccuracyMetersPerSecond()>2f)) {
+                      above=-1;below=-1;consecutive=0;lastFix=-1;return;
                   }
-                  if(lastLaunch>0 && openedAt>=lastLaunch) active=true;
-                  if(speed>10f) {
+                  if(lastFix>=0 && fix<=lastFix)return;
+                  if(lastFix>=0 && fix-lastFix>2500L){above=-1;below=-1;consecutive=0;}
+                  lastFix=fix;
+                  float speed=l.getSpeed()*3.6f;
+                  boolean suppressed=options(this).getBoolean("suppressed",false);
+                  if(lastLaunch>0 && openedAt>=lastLaunch)active=true;
+                  if(speed>10f){
                       below=-1;
-                      if(above<0) above=now;
-                      if(!active && now-above>=3000 && (lastLaunch==0 || now-lastLaunch>=15000) && Settings.canDrawOverlays(this)) {
-                          lastLaunch=now;
-                          Intent i = new Intent(this,MainActivity.class).putExtra("mknav_auto_drive",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                          try { startActivity(i); report("Driving detected - opening free drive or active route"); } catch(RuntimeException e) { android.util.Log.w("MKNav","Wake failed",e); }
+                      if(above<0){above=fix;consecutive=1;}else consecutive++;
+                      if(fix-above>=10000L && consecutive>=5){
+                          driveSession=true;
+                          if(visible)active=true;
+                          if(!active && !suppressed && !visible && (lastLaunch==0 || now-lastLaunch>=15000L) && Settings.canDrawOverlays(this)){
+                              lastLaunch=now;
+                              Intent i=new Intent(this,MainActivity.class).putExtra("mknav_auto_drive",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                              try{startActivity(i);}catch(RuntimeException e){android.util.Log.w("MKNav","Wake failed",e);}
+                          }
                       }
-                  } else {
-                      above=-1;
-                      if(speed<3f) {
-                          if(below<0) below=now;
-                          if(now-below>=120000) { active=false; lastLaunch=0; openedAt=-1; }
-                      } else below=-1;
+                  }else{
+                      above=-1;consecutive=0;
+                      if(speed<3f){
+                          if(below<0)below=fix;
+                          if(fix-below>=120000L){
+                              active=false;driveSession=false;lastLaunch=0;openedAt=-1;
+                              if(suppressed)options(this).edit().putBoolean("suppressed",false).apply();
+                          }
+                      }else below=-1;
+                  }
+                  if(now-lastNotice>=3000){
+                      lastNotice=now;
+                      String state=suppressed?"Manually closed - waiting for next trip":active?"Drive mode active":above>=0?"Qualifying "+Math.min(10,(fix-above)/1000)+" / 10 sec": "Waiting for sustained speed";
+                      if(!Settings.canDrawOverlays(this))state="Allow display over other apps";
+                      report(String.format(java.util.Locale.US,"GPS %.1f km/h | %s",speed,state));
                   }
               }
               public void onProviderEnabled(String p) {}
-              public void onProviderDisabled(String p) { above=-1; }
+              public void onProviderDisabled(String p) { above=-1;below=-1;lastFix=-1;consecutive=0; }
               public void onStatusChanged(String p,int s,Bundle b) {}
               public void onDestroy() {
                   if(gps!=null) gps.removeUpdates(this);
@@ -229,7 +306,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V14 APK
+      - name: Compile V15 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -242,6 +319,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V14-Free-Drive-APK
+          name: MKNav-Jelly-Star-V15-Free-Drive-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
