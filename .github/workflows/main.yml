@@ -1,10 +1,10 @@
-name: Build MKNav Jelly Star V13 Native GPS
+name: Build MKNav Jelly Star V14 Free Drive
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/MKNav-V13.yml'
+      - '.github/workflows/MKNav-V14.yml'
       - '.github/workflows/main.yml'
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
         with:
           ref: 81f50be0c967e833ece0c188394fc5159b582537
           persist-credentials: false
-      - name: Restore V11 source and apply V13 driving monitor
+      - name: Restore V11 source and apply V14 free-drive monitor
         shell: bash
         run: |
           set -euo pipefail
@@ -62,6 +62,31 @@ jobs:
           s = s.replace('private void startGps(){', 'private void startGps(){DriveMonitor.arm(this);')
           s = s.replace('AUTO-OPEN ABOVE 20 km/h', 'AUTO-OPEN ABOVE 10 km/h')
           s = s.replace('if(speedKmh>20f)', 'if(speedKmh>10f)')
+          # Force the existing free-drive HUD immediately when the GPS service launches it.
+          anchor = 'status="READY · CHOOSE A DESTINATION";refresh();}'
+          assert anchor in s, 'Original free-drive entry point not found'
+          s = s.replace(anchor, 'status="READY · CHOOSE A DESTINATION";refresh();applyDriveIntent(getIntent());}', 1)
+          resume = '@Override protected void onResume(){super.onResume();if(prefs!=null)consumeRemoteDestination();}'
+          assert resume in s, 'Original onResume not found'
+          s = s.replace(resume, resume + '''
+              @Override protected void onNewIntent(Intent intent){
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  applyDriveIntent(intent);
+              }
+              private void applyDriveIntent(Intent intent){
+                  if(intent==null || !intent.getBooleanExtra("mknav_auto_drive",false)) return;
+                  intent.removeExtra("mknav_auto_drive");
+                  drivingReady=true;
+                  fastFixes=2;
+                  lastFastAt=android.os.SystemClock.elapsedRealtime();
+                  if(destination==null) status="DRIVE MODE · NO DESTINATION";
+                  DriveMonitor.confirmOpened();
+                  refresh();
+              }
+          ''')
+          s = s.replace('speedKmh<12f && tick-lastFastAt>30000','speedKmh<3f && tick-lastFastAt>120000')
+          s = s.replace('status="READY · CHOOSE A DESTINATION";refresh();}', 'status=drivingReady?"DRIVE MODE · NO DESTINATION":"READY · CHOOSE A DESTINATION";refresh();}')
           j.write_text(s)
           # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
           watch = j.with_name('WatchLinkService.java')
@@ -70,8 +95,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(13,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"13.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(14,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"14.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -89,6 +114,8 @@ jobs:
           public class DriveMonitor extends Service implements LocationListener {
               private static final String CHANNEL = "drive_monitor";
               private static boolean attached;
+              private static volatile long openedAt = -1;
+              public static void confirmOpened() { openedAt = SystemClock.elapsedRealtime(); }
               private LocationManager gps;
               private PowerManager.WakeLock cpu;
               private long above = -1, below = -1, lastFix = -1;
@@ -159,19 +186,20 @@ jobs:
                       lastNotice=now;
                       report(String.format(java.util.Locale.US,"GPS %.1f km/h | %s",speed,Settings.canDrawOverlays(this)?"Auto-open ready":"Allow display over other apps"));
                   }
+                  if(lastLaunch>0 && openedAt>=lastLaunch) active=true;
                   if(speed>10f) {
                       below=-1;
                       if(above<0) above=now;
-                      if(!active && now-above>=3000 && now-lastLaunch>=5000 && Settings.canDrawOverlays(this)) {
+                      if(!active && now-above>=3000 && (lastLaunch==0 || now-lastLaunch>=15000) && Settings.canDrawOverlays(this)) {
                           lastLaunch=now;
-                          Intent i = new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                          try { startActivity(i); active=true; report("Driving detected - opening navigation"); } catch(RuntimeException e) { android.util.Log.w("MKNav","Wake failed",e); }
+                          Intent i = new Intent(this,MainActivity.class).putExtra("mknav_auto_drive",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                          try { startActivity(i); report("Driving detected - opening free drive or active route"); } catch(RuntimeException e) { android.util.Log.w("MKNav","Wake failed",e); }
                       }
                   } else {
                       above=-1;
                       if(speed<3f) {
                           if(below<0) below=now;
-                          if(now-below>=120000) active=false;
+                          if(now-below>=120000) { active=false; lastLaunch=0; openedAt=-1; }
                       } else below=-1;
                   }
               }
@@ -201,7 +229,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V13 APK
+      - name: Compile V14 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -214,6 +242,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V13-Native-GPS-APK
+          name: MKNav-Jelly-Star-V14-Free-Drive-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
