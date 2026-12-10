@@ -1,4 +1,4 @@
-name: Build MKNav Jelly Star V21 Massive Road Ticker
+name: Build MKNav Jelly Star V21.1 Massive Road Ticker
 on:
   workflow_dispatch:
   push:
@@ -329,8 +329,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(21,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\121.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(22,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',lambda m:m[1]+'"21.1"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -497,7 +497,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V21 APK
+      - name: Compile V21.1 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -510,6 +510,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V21-Massive-Road-Ticker-APK
+          name: MKNav-Jelly-Star-V21.1-Massive-Road-Ticker-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
