@@ -1,4 +1,4 @@
-name: Build MKNav Jelly Star V18 Directional Green Zones
+name: Build MKNav Jelly Star V19 Full Width Road Guidance
 on:
   workflow_dispatch:
   push:
@@ -276,6 +276,45 @@ jobs:
                   }
               }
           '''+s[pos:]
+          # V19: full-width readable upcoming-road guidance, animated only on overflow.
+          old='text(canvas,trim(instruction,30),766,557,34,faint,false);'
+          assert s.count(old)==1, 'Upcoming road guidance anchor missing'
+          s=s.replace(old,'drawUpcomingRoad(canvas,instruction,accent);',1)
+          anchor='private void text(Canvas c,String t,float x,float y,float size,int color,boolean strong)'
+          assert s.count(anchor)==1
+          s=s.replace(anchor,'''
+              private String lastRoad="";
+              private long roadChangedAt=0;
+              private void drawUpcomingRoad(Canvas c,String road,int tint){
+                  String value=road==null?"":road.trim();
+                  if(value.isEmpty())value="CONTINUE";
+                  long now=android.os.SystemClock.uptimeMillis();
+                  if(!value.equals(lastRoad)){lastRoad=value;roadChangedAt=now;}
+                  box(c,18,484,1518,566,0xff090c16,245);
+                  c.save();
+                  c.clipRect(38,486,1498,565);
+                  p.reset();p.setAntiAlias(true);
+                  p.setTypeface(Typeface.create("sans-serif-condensed",Typeface.BOLD));
+                  p.setColor(0xfff4efff);p.setTextSize(66f);
+                  p.setTextAlign(Paint.Align.LEFT);
+                  float width=p.measureText(value), available=1460f;
+                  float y=525f-(p.ascent()+p.descent())/2f;
+                  if(width<=available){
+                      c.drawText(value,768f-width/2f,y,p);
+                  }else{
+                      float overflow=width-available;
+                      float travelMs=overflow/0.12f;
+                      float cycle=1800f+travelMs+1800f+travelMs;
+                      float phase=(now-roadChangedAt)%cycle;
+                      float offset=phase<1800f?0f:phase<1800f+travelMs?
+                          (phase-1800f)*0.12f:phase<3600f+travelMs?
+                          overflow:Math.max(0f,overflow-(phase-3600f-travelMs)*0.12f);
+                      c.drawText(value,38f-offset,y,p);
+                      postInvalidateOnAnimation();
+                  }
+                  c.restore();
+              }
+          '''+anchor,1)
           j.write_text(s)
           # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
           watch = j.with_name('WatchLinkService.java')
@@ -284,8 +323,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(18,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"18.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(19,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',r'\1"19.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -452,7 +491,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V18 APK
+      - name: Compile V19 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -465,6 +504,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V18-Directional-GeoJSON-APK
+          name: MKNav-Jelly-Star-V19-Road-Guidance-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
