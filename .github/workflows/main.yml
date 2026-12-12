@@ -1,4 +1,4 @@
-name: Build MKNav Jelly Star V22 Responsive GPS
+name: Build MKNav Jelly Star V23 Road Vectors
 on:
   workflow_dispatch:
   push:
@@ -365,6 +365,105 @@ jobs:
           anchor='private double turnMetres=0,remainingMetres=0,zoneMetres=-1;'
           assert s.count(anchor)==1
           s=s.replace(anchor,anchor+'\\n private GoogleApi.Route progressRoute;\\n private double acceptedAlong;'.replace('\\n','\n'),1)
+
+          # V23: passenger-operated Bluetooth roadside vector recorder.
+          s=s.replace('last=l;\n             lastAcceptedSpeedAt=', 'last=l;\n             recordRoadFix(l);\n             lastAcceptedSpeedAt=',1)
+          assert 'recordRoadFix(l);' in s
+          assert 'dispatchKeyEvent(' not in s, 'Existing keyboard handler requires integration'
+          pos=s.rfind('}')
+          s=s[:pos]+r'''
+              private int roadKey=0;
+              private android.location.Location roadPrevious;
+              private final java.util.ArrayList<android.location.Location> roadFixes=new java.util.ArrayList<>();
+              private final android.media.ToneGenerator roadTone=new android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC,70);
+              private double roadOffset(String side){return getSharedPreferences("road_vectors",0).getFloat(side,5f);}
+              private void roadBeep(int tone){try{roadTone.startTone(tone,150);}catch(Exception ignored){}}
+              @Override public boolean dispatchKeyEvent(android.view.KeyEvent e){
+                  int k=e.getKeyCode();
+                  if(k!=android.view.KeyEvent.KEYCODE_B && k!=android.view.KeyEvent.KEYCODE_N && k!=android.view.KeyEvent.KEYCODE_M && k!=android.view.KeyEvent.KEYCODE_O)return super.dispatchKeyEvent(e);
+                  if(getCurrentFocus() instanceof android.widget.EditText)return super.dispatchKeyEvent(e);
+                  if(k==android.view.KeyEvent.KEYCODE_O){
+                      if(e.getAction()==android.view.KeyEvent.ACTION_DOWN && e.getRepeatCount()==0 && roadKey==0 && speedKmh==0f) roadOffsetDialog();
+                      return true;
+                  }
+                  if(e.getAction()==android.view.KeyEvent.ACTION_DOWN && e.getRepeatCount()==0 && roadKey==0){
+                      roadKey=k;roadFixes.clear();roadPrevious=null;
+                      roadBeep(android.media.ToneGenerator.TONE_PROP_BEEP);
+                  }else if(e.getAction()==android.view.KeyEvent.ACTION_UP && roadKey==k)finishRoadVector();
+                  return true;
+              }
+              @Override public void onWindowFocusChanged(boolean focus){
+                  super.onWindowFocusChanged(focus);
+                  if(!focus && roadKey!=0)finishRoadVector();
+              }
+              private void roadOffsetDialog(){
+                  LinearLayout layout=new LinearLayout(this);layout.setOrientation(1);
+                  android.widget.EditText left=new android.widget.EditText(this),right=new android.widget.EditText(this);
+                  for(android.widget.EditText field:new android.widget.EditText[]{left,right}){
+                      field.setInputType(8194);layout.addView(field);
+                  }
+                  left.setHint("Left offset metres");right.setHint("Right offset metres");
+                  left.setText(""+roadOffset("left"));right.setText(""+roadOffset("right"));
+                  new AlertDialog.Builder(this).setTitle("Road vector offsets: left / right (m)").setView(layout).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{
+                      try{float a=Float.parseFloat(left.getText().toString()),b=Float.parseFloat(right.getText().toString());
+                          if(!(a>=0 && a<=100 && b>=0 && b<=100))throw new IllegalArgumentException();
+                          getSharedPreferences("road_vectors",0).edit().putFloat("left",a).putFloat("right",b).apply();
+                      }catch(Exception ex){toast("Offsets must be 0 to 100 m");}
+                  }).show();
+              }
+              private void recordRoadFix(android.location.Location l){
+                  if(roadKey==0 || !l.hasAccuracy() || l.getAccuracy()>15f || !l.hasSpeed() || l.getSpeed()<1f)return;
+                  if(roadPrevious!=null && roadPrevious.distanceTo(l)<2f)return;
+                  roadFixes.add(new android.location.Location(l));roadPrevious=new android.location.Location(l);
+                  if(roadFixes.size()>=20000)finishRoadVector();
+              }
+              private org.json.JSONArray roadCoordinates(double offset,boolean left) throws Exception{
+                  org.json.JSONArray coords=new org.json.JSONArray();
+                  for(int i=0;i<roadFixes.size();i++){
+                      android.location.Location a=roadFixes.get(i);
+                      float heading=a.hasBearing()?a.getBearing():(i+1<roadFixes.size()?a.bearingTo(roadFixes.get(i+1)):roadFixes.get(i-1).bearingTo(a));
+                      double t=Math.toRadians(heading+(left?-90:90)),p=Math.toRadians(a.getLatitude()),q=Math.toRadians(a.getLongitude()),d=offset/6371008.8;
+                      double lat=Math.asin(Math.sin(p)*Math.cos(d)+Math.cos(p)*Math.sin(d)*Math.cos(t));
+                      double lon=q+Math.atan2(Math.sin(t)*Math.sin(d)*Math.cos(p),Math.cos(d)-Math.sin(p)*Math.sin(lat));
+                      coords.put(new org.json.JSONArray().put((Math.toDegrees(lon)+540)%360-180).put(Math.toDegrees(lat)));
+                  }
+                  return coords;
+              }
+              private void finishRoadVector(){
+                  int k=roadKey;roadKey=0;
+                  if(roadFixes.size()<2){roadFixes.clear();roadBeep(android.media.ToneGenerator.TONE_PROP_NACK);toast("No usable road vector");return;}
+                  try{
+                      org.json.JSONArray features=new org.json.JSONArray();
+                      for(String side:new String[]{"left","right"}){
+                          if(k==android.view.KeyEvent.KEYCODE_B && side.equals("right") || k==android.view.KeyEvent.KEYCODE_M && side.equals("left"))continue;
+                          double offset=roadOffset(side);
+                          org.json.JSONObject props=new org.json.JSONObject().put("side",side).put("offset_m",offset).put("estimated",true);
+                          org.json.JSONObject geometry=new org.json.JSONObject().put("type","LineString").put("coordinates",roadCoordinates(offset,side.equals("left")));
+                          features.put(new org.json.JSONObject().put("type","Feature").put("properties",props).put("geometry",geometry));
+                      }
+                      byte[] data=new org.json.JSONObject().put("type","FeatureCollection").put("features",features).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                      String name="MKNav-"+System.currentTimeMillis()+".geojson";
+                      if(android.os.Build.VERSION.SDK_INT>=29){
+                          android.content.ContentValues values=new android.content.ContentValues();
+                          values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);
+                          values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/geo+json");
+                          values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/MKNav");
+                          values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+                          android.net.Uri uri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values);
+                          if(uri==null)throw new java.io.IOException("Cannot create export");
+                          try{
+                              try(java.io.OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new java.io.IOException("Cannot open export");out.write(data);}
+                              values.clear();values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);getContentResolver().update(uri,values,null,null);
+                          }catch(Exception ex){getContentResolver().delete(uri,null,null);throw ex;}
+                      }else{
+                          java.io.File dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
+                          try(java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(dir,name))){out.write(data);}
+                      }
+                      roadBeep(android.media.ToneGenerator.TONE_PROP_ACK);toast("Road vector saved");
+                  }catch(Exception ex){roadBeep(android.media.ToneGenerator.TONE_PROP_NACK);toast("Vector export failed");}
+                  finally{roadFixes.clear();roadPrevious=null;}
+              }
+          '''+s[pos:]
           j.write_text(s)
           # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
           watch = j.with_name('WatchLinkService.java')
@@ -373,8 +472,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(23,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',lambda m:m[1]+'"22.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(24,int(m[2])+1)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',lambda m:m[1]+'"23.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -541,7 +640,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V22 APK
+      - name: Compile V23 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -554,6 +653,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V22-Responsive-GPS-APK
+          name: MKNav-Jelly-Star-V23-Road-Vectors-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
