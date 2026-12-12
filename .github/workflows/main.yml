@@ -367,8 +367,8 @@ jobs:
           s=s.replace(anchor,anchor+'\\n private GoogleApi.Route progressRoute;\\n private double acceptedAlong;'.replace('\\n','\n'),1)
 
           # V23: passenger-operated Bluetooth roadside vector recorder.
-          s=s.replace('last=l;\n             lastAcceptedSpeedAt=', 'last=l;\n             recordRoadFix(l);\n             lastAcceptedSpeedAt=',1)
-          assert 'recordRoadFix(l);' in s
+          s,n=re.subn(r'(last=l;\s*)(lastAcceptedSpeedAt=)',r'\1recordRoadFix(l);\n    \2',s,count=1)
+          assert n==1, 'V23 GPS callback injection failed'
           assert 'dispatchKeyEvent(' not in s, 'Existing keyboard handler requires integration'
           pos=s.rfind('}')
           s=s[:pos]+r'''
