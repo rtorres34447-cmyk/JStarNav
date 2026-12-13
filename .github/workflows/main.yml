@@ -1,4 +1,4 @@
-name: Build MKNav Jelly Star V25 GPS Vector Recording
+name: Build MKNav Jelly Star V26 GPS Vector Recording
 on:
   workflow_dispatch:
   push:
@@ -17,8 +17,6 @@ jobs:
           ref: 81f50be0c967e833ece0c188394fc5159b582537
           persist-credentials: false
       - name: Restore V11 source and apply navigation updates
-        env:
-          GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -486,14 +484,6 @@ jobs:
                   finally{roadFixes.clear();roadPrevious=null;}
               }
           '''+s[pos:]
-          # Default to the build-time key; preserve a nonempty user override.
-          import json
-          api_key=os.environ.get('GOOGLE_MAPS_API_KEY','').strip()
-          if not re.fullmatch(r'AIza[A-Za-z0-9_-]{35}',api_key):
-              raise SystemExit('GOOGLE_MAPS_API_KEY missing or invalid; configure repository Actions secret')
-          old='private String key(){return prefs.getString("google_key","").trim();}'
-          assert s.count(old)==1, 'Google key accessor not found'
-          s=s.replace(old,'private String key(){String custom=prefs.getString("google_key","").trim();return custom.isEmpty()?'+json.dumps(api_key)+':custom;}',1)
           j.write_text(s)
           # Keep Bluetooth destination transfer, but remove its duplicate speed monitor.
           watch = j.with_name('WatchLinkService.java')
@@ -502,8 +492,8 @@ jobs:
           watch.write_text(w.replace('beginSpeedMonitoring();', ''))
           g = project / 'app/build.gradle'
           s = g.read_text()
-          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(26,int(m[2])+1)),s)
-          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',lambda m:m[1]+'"25.0"',s)
+          s = re.sub(r'(\bversionCode\s+)(\d+)',lambda m:m[1]+str(max(27,int(m[2])+2)),s)
+          s = re.sub(r'''(\bversionName\s+)["'][^"']*["']''',lambda m:m[1]+'"26.0"',s)
           g.write_text(s)
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'PROJECT_DIR={project}\n')
@@ -670,7 +660,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-disabled: true
-      - name: Compile V25 APK
+      - name: Compile V26 APK
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -681,8 +671,25 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep 15; fi
           done
           exit 1
+      - name: Verify APK contains no bundled Google API key
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, zipfile
+          paths = list(pathlib.Path('app/build/outputs/apk/debug').glob('*.apk'))
+          if not paths:
+              raise SystemExit('No APK to verify')
+          pattern = re.compile(rb'AIza[A-Za-z0-9_-]{35}')
+          for apk in paths:
+              with zipfile.ZipFile(apk) as archive:
+                  for member in archive.infolist():
+                      if pattern.search(archive.read(member)):
+                          raise SystemExit('Google API key pattern found; APK will not be uploaded')
+          print('APK entries checked: no bundled Google API key pattern found')
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: MKNav-Jelly-Star-V25-APK
+          name: MKNav-Jelly-Star-V26-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
